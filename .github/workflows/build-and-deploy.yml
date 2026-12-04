@@ -1,0 +1,103 @@
+# Build portfolio and deploy to GitHub Pages
+#
+# Add this file as `.github/workflows/build-and-deploy.yml` in the
+# `SobanAhmad-28.github.io` repo (after that repo is created).
+# It builds Soban-portfolio (SobanAhmad-28/Soban-portfolio, master) as a
+# static export on the GitHub runner and publishes the output to this
+# repo's main branch, which GitHub Pages serves at
+# https://sobanahmad-28.github.io/
+# Vercel is untouched: the source repo is only read, and the export
+# config is enabled via NEXT_EXPORT=true (see next.config.ts in
+# Soban-portfolio, commit 31a107f).
+#
+# After adding this file, enable Pages in the repo:
+# Settings -> Pages -> Source: Deploy from a branch, Branch: main, Folder: / (root).
+# The workflow runs on creation (push), on manual dispatch, and daily at
+# 03:00 UTC to pick up portfolio updates. Its deploy commit contains
+# [skip ci] so it does not re-trigger itself.
+
+name: Build portfolio and deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "0 3 * * *" # daily: pick up portfolio updates
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Pages repo
+        uses: actions/checkout@v4
+        with:
+          path: pages
+
+      - name: Checkout portfolio source
+        uses: actions/checkout@v4
+        with:
+          repository: SobanAhmad-28/Soban-portfolio
+          ref: master
+          path: source
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: source/package-lock.json
+
+      # Export-only patches, applied on the runner only and never
+      # committed, so Vercel never sees them:
+      # - sitemap.ts / robots.ts need `dynamic = 'force-static'` in
+      #   export mode or their output can be silently dropped.
+      # - /projects/[slug] needs `dynamicParams = false` in export mode.
+      # Both are incompatible with cacheComponents, which is why they
+      # are NOT added to the source files.
+      - name: Apply export-only patches (runner only, never committed)
+        working-directory: source
+        run: |
+          node -e "
+          const fs = require('fs');
+          for (const f of ['src/app/sitemap.ts', 'src/app/robots.ts']) {
+            let s = fs.readFileSync(f, 'utf8');
+            if (!s.includes(\"dynamic = 'force-static'\")) {
+              s = \"export const dynamic = 'force-static';\n\" + s;
+            }
+            fs.writeFileSync(f, s);
+          }
+          let p = fs.readFileSync('src/app/projects/[slug]/page.tsx', 'utf8');
+          if (!p.includes('dynamicParams = false')) {
+            p = \"export const dynamicParams = false;\n\" + p;
+          }
+          fs.writeFileSync('src/app/projects/[slug]/page.tsx', p);
+          console.log('export-only patches applied');
+          "
+
+      - name: Install and build static export
+        working-directory: source
+        env:
+          NEXT_EXPORT: "true"
+        run: |
+          npm ci
+          npm run build
+          touch out/.nojekyll
+          ls out
+
+      - name: Publish to Pages repo root
+        run: |
+          rsync -a --delete --exclude '.git' --exclude '.github' source/out/ pages/
+          cd pages
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No changes to deploy"
+          else
+            git commit -m "Deploy portfolio from Soban-portfolio [skip ci]"
+            git push origin main
+          fi
